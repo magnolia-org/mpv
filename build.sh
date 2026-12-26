@@ -20,7 +20,7 @@ case "$TARGET" in
 esac
 CROSS=x86_64-w64-mingw32
 
-mkdir -p "$SRC" "$OUT" "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$WORK/bin"
+mkdir -p "$SRC" "$OUT/licenses" "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$WORK/bin"
 export CFLAGS="-O2 -ffunction-sections -fdata-sections -I$PREFIX/include"
 export CXXFLAGS="$CFLAGS"
 export LDFLAGS="-L$PREFIX/lib"
@@ -64,17 +64,36 @@ INI
     -DCMAKE_CXX_COMPILER="$CROSS-g++-posix" -DCMAKE_RC_COMPILER="$CROSS-windres")
 fi
 
-# changes with the version of a library, our patches to it and how it is built
+# another compiler starts from scratch
+if [ "$TARGET" = macos ]; then TOOLS="$(cc --version)"
+else TOOLS="$(cat "$ROOT/docker/$TARGET.Dockerfile"; [ "$TARGET" = linux ] && gcc --version || "$CROSS-gcc-posix" --version)"; fi
+
+# what has to be built before a library, and makes it outdated when it changes
+dependencies() {
+  case "$1" in
+    freetype) echo zlib ;;
+    harfbuzz) echo freetype ;;
+    libass) echo freetype fribidi harfbuzz ;;
+    libva) echo libdrm ;;
+    vulkan-loader) echo vulkan-headers ;;
+    libplacebo) echo lcms2 shaderc spirv-cross libdovi vulkan-headers vulkan-loader moltenvk ;;
+    ffmpeg) echo zlib dav1d openssl libdrm libva nv-codec-headers ;;
+    mpv) echo libass zimg display-info libplacebo ffmpeg ;;
+  esac
+}
+
+# changes with everything that has an influence on a library
 fingerprint() {
   { grep "^$1 " "$ROOT/sources.txt"; cat "$ROOT/patches/$1"-*.patch 2>/dev/null || true
-    declare -f "build_${1//-/_}"; } | cksum
+    declare -f "build_${1//-/_}" meson_build cmake_build
+    echo "$TOOLS $CFLAGS $LDFLAGS ${MESON[*]} ${CMAKE[*]}"
+    for library in $(dependencies "$1"); do cat "$OUT/$library.done" 2>/dev/null || true; done; } | cksum
 }
 
 # downloads a library in the exact version of sources.txt, and applies our patches to it
 fetch() {
   local name="$1" url commit dir="$SRC/$1"
   read -r url commit < <(awk -v name="$name" '$1 == name { print $2, $3 }' "$ROOT/sources.txt")
-  [ "$(cat "$dir/.fetched" 2>/dev/null)" = "$(fingerprint "$name")" ] && return
   rm -rf "$dir"
   git init -q "$dir"
   git -C "$dir" fetch -q --depth 1 "$url" "$commit"
@@ -82,10 +101,15 @@ fetch() {
   for patch in "$ROOT/patches/$name"-*.patch; do
     if [ -f "$patch" ]; then git -C "$dir" apply "$patch"; fi
   done
-  fingerprint "$name" > "$dir/.fetched"
 }
 
-# runs a step once: build <name> <function>
+keep_licenses() {
+  find "$2" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' \) \
+    | while read -r file; do cp "$file" "$OUT/licenses/$1-$(basename "$file")"; done
+}
+
+# builds a library unless that already happened. only what it installs is kept, so $WORK stays
+# small enough to be cached
 build() {
   local name="$1"
   [ "$(cat "$OUT/$name.done" 2>/dev/null)" = "$(fingerprint "$name")" ] && return
@@ -94,7 +118,9 @@ build() {
   rm -rf "${OUT:?}/$name"
   mkdir -p "$OUT/$name"
   (cd "$OUT/$name" && "build_${name//-/_}" "$SRC/$name")
+  keep_licenses "$name" "$SRC/$name"
   fingerprint "$name" > "$OUT/$name.done"
+  rm -rf "${OUT:?}/$name" "${SRC:?}/$name"
 }
 
 meson_build() {
@@ -120,7 +146,8 @@ build_freetype() {
 }
 build_fribidi() { meson_build "$1" -Ddocs=false -Dtests=false -Dbin=false; }
 build_harfbuzz() {
-  meson_build "$1" -Dauto_features=disabled -Dfreetype=enabled
+  meson_build "$1" -Dauto_features=disabled -Dfreetype=enabled -Dtests=disabled -Dutilities=disabled \
+    -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
 }
 build_libass() {
   local fonts=(-Dfontconfig=disabled)
@@ -162,14 +189,21 @@ build_vulkan_loader() {
 }
 build_shaderc() {
   (cd "$1" && python3 utils/git-sync-deps >/dev/null)
-  cmake_build "$1" -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
-    -DSPIRV_SKIP_EXECUTABLES=ON -DENABLE_GLSLANG_BINARIES=OFF
-  rm -f "$PREFIX"/lib/libshaderc_shared* "$PREFIX"/bin/libshaderc_shared*
-  cp "$PREFIX/lib/pkgconfig/shaderc_combined.pc" "$PREFIX/lib/pkgconfig/shaderc.pc"
-  # it leaves out the c++ library
+  cmake "$1" "${CMAKE[@]}" -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON \
+    -DSHADERC_SKIP_COPYRIGHT_CHECK=ON -DSPIRV_SKIP_EXECUTABLES=ON -DENABLE_GLSLANG_BINARIES=OFF
+  # installing it would also build a shared library and a program
+  ninja -j "$JOBS" libshaderc/libshaderc_combined.a
+  cp libshaderc/libshaderc_combined.a "$PREFIX/lib/"
+  cp -R "$1/libshaderc/include/shaderc" "$PREFIX/include/"
   local cxx=-lstdc++
   [ "$TARGET" = macos ] && cxx=-lc++
-  echo "Libs.private: $cxx" >> "$PREFIX/lib/pkgconfig/shaderc.pc"
+  cat > "$PREFIX/lib/pkgconfig/shaderc.pc" <<PC
+Name: shaderc
+Description: shaderc, linked statically
+Version: $(awk '$1 == "shaderc" { print $4 }' "$ROOT/sources.txt")
+Libs: -L$PREFIX/lib -lshaderc_combined $cxx
+Cflags: -I$PREFIX/include
+PC
 }
 build_spirv_cross() {
   cmake_build "$1" -DSPIRV_CROSS_SHARED=OFF -DSPIRV_CROSS_STATIC=ON -DSPIRV_CROSS_CLI=OFF \
@@ -249,12 +283,13 @@ build_mpv() {
 
 # there is no loader on macos, libmpv contains the driver itself
 install_moltenvk() {
-  [ -f "$PREFIX/lib/libMoltenVK.a" ] && return
+  [ "$(cat "$OUT/moltenvk.done" 2>/dev/null)" = "$MOLTENVK_SHA256" ] && return
   local tar="$SRC/moltenvk-$MOLTENVK_VERSION.tar"
   curl -fsSL -o "$tar" \
     "https://github.com/KhronosGroup/MoltenVK/releases/download/v$MOLTENVK_VERSION/MoltenVK-macos.tar"
   echo "$MOLTENVK_SHA256  $tar" | shasum -a 256 -c -
   tar -xf "$tar" -C "$OUT"
+  keep_licenses moltenvk "$OUT/MoltenVK"
   lipo "$OUT/MoltenVK/MoltenVK/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a" \
     -thin arm64 -output "$PREFIX/lib/libMoltenVK.a"
   cat > "$PREFIX/lib/pkgconfig/vulkan.pc" <<PC
@@ -264,6 +299,8 @@ Version: 1.4.370
 Libs: -L$PREFIX/lib -lMoltenVK -framework Metal -framework Foundation -framework QuartzCore -framework IOSurface -framework IOKit -framework CoreGraphics -framework AppKit -lc++
 Cflags: -I$PREFIX/include
 PC
+  echo "$MOLTENVK_SHA256" > "$OUT/moltenvk.done"
+  rm -rf "$tar" "$OUT/MoltenVK"
 }
 
 package() {
@@ -294,11 +331,7 @@ package() {
       if "$CROSS-objdump" -p "$dir/libmpv-2.dll" | grep "DLL Name: lib"; then exit 1; fi ;;
   esac
   cp "$ROOT/sources.txt" "$dir/"
-  for source in "$OUT"/*.done; do
-    source="$(basename "$source" .done)"
-    find "$SRC/$source" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' \) \
-      | while read -r file; do cp "$file" "$dir/licenses/$source-$(basename "$file")"; done
-  done
+  cp "$OUT"/licenses/* "$dir/licenses/"
   tar -C "$WORK" -czf "$ROOT/dist/$name.tar.gz" "$name"
   (cd "$ROOT/dist" && { sha256sum "$name.tar.gz" 2>/dev/null || shasum -a 256 "$name.tar.gz"; } > "$name.tar.gz.sha256")
   ls -l "$dir" "$ROOT/dist"

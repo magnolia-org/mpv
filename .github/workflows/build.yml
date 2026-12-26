@@ -18,6 +18,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      # libraries that didn't change are taken from the last build on main
+      - uses: actions/cache@v4
+        with:
+          path: work
+          key: ${{ matrix.target }}-${{ hashFiles('build.sh', 'sources.txt', 'patches/*', 'docker/*') }}
+          restore-keys: ${{ matrix.target }}-
       - run: docker build -t build -f docker/${{ matrix.target }}.Dockerfile docker
       - run: docker run --rm -v "$PWD:/mpv" build ./build.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
@@ -35,6 +41,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      # libraries that didn't change are taken from the last build on main
+      - uses: actions/cache@v4
+        with:
+          path: work
+          key: macos-${{ hashFiles('build.sh', 'sources.txt', 'patches/*', 'docker/*') }}
+          restore-keys: macos-
       - run: |
           brew install meson ninja pkgconf
           curl -fsSL -o cargo-c.zip https://github.com/lu-zero/cargo-c/releases/download/v0.10.28/cargo-c-macos.zip
