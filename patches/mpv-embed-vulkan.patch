@@ -1,0 +1,301 @@
+diff --git a/include/mpv/embed_vk.h b/include/mpv/embed_vk.h
+new file mode 100644
+index 0000000..3bc7023
+--- /dev/null
++++ b/include/mpv/embed_vk.h
+@@ -0,0 +1,47 @@
++#ifndef MPV_EMBED_VK_H_
++#define MPV_EMBED_VK_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "client.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * Lets mpv draw into a vulkan surface of the application, with vo=gpu-next,
++ * gpu-api=vulkan and gpu-context=embedvk. There is one surface per process.
++ * All callbacks run on mpv's video thread.
++ */
++typedef struct mpv_vk_embed {
++    /* passed to every callback */
++    void *priv;
++    /* the instance extension the surface needs, like VK_KHR_wayland_surface */
++    const char *surface_extension;
++    /* instance is a VkInstance, get_proc_addr a PFN_vkGetInstanceProcAddr and
++     * surface a VkSurfaceKHR, which mpv destroys. returns false on failure */
++    bool (*create_surface)(void *priv, void *instance, void *get_proc_addr,
++                           uint64_t *surface);
++    /* called after every presented frame. optional */
++    void (*presented)(void *priv);
++} mpv_vk_embed;
++
++/**
++ * Sets where to draw, or forgets it with NULL. The struct is copied. Its
++ * callbacks have to stay valid until every video output that uses them is gone.
++ */
++MPV_EXPORT void mpv_vk_embed_set(const mpv_vk_embed *embed);
++
++/**
++ * Tells mpv the size of the surface in physical pixels. Can be called from any
++ * thread, also before mpv_vk_embed_set.
++ */
++MPV_EXPORT void mpv_vk_embed_resize(int width, int height);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/meson.build b/meson.build
+index b15f310..239009f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1355,6 +1355,7 @@ if features['vulkan']
+     dependencies += vulkan
+     sources += files('video/out/hwdec/hwdec_vulkan.c',
+                      'video/out/vulkan/context.c',
++                     'video/out/vulkan/context_embed.c',
+                      'video/out/vulkan/utils.c',
+                      'video/filter/vf_gpu_vulkan.c')
+ endif
+@@ -1850,7 +1851,7 @@ if get_option('libmpv')
+     pkg.generate(libmpv, version: client_api_version,
+                  description: 'mpv media player client library')
+ 
+-    headers = ['include/mpv/client.h', 'include/mpv/render.h',
++    headers = ['include/mpv/client.h', 'include/mpv/embed_vk.h', 'include/mpv/render.h',
+                'include/mpv/render_d3d11.h', 'include/mpv/render_gl.h',
+                'include/mpv/stream_cb.h']
+     install_headers(headers, subdir: 'mpv')
+diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
+index 60c0641..457c4d6 100644
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -50,6 +50,7 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_xlib;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_android;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_display;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
++extern const struct ra_ctx_fns ra_ctx_vulkan_embed;
+ 
+ /* Direct3D 11 */
+ extern const struct ra_ctx_fns ra_ctx_d3d11;
+@@ -96,6 +97,7 @@ static const struct ra_ctx_fns *const contexts[] = {
+ #if HAVE_COCOA && HAVE_SWIFT
+     &ra_ctx_vulkan_mac,
+ #endif
++    &ra_ctx_vulkan_embed,
+ #endif
+ 
+ // OpenGL contexts:
+diff --git a/video/out/vulkan/context_embed.c b/video/out/vulkan/context_embed.c
+new file mode 100644
+index 0000000..5dd4750
+--- /dev/null
++++ b/video/out/vulkan/context_embed.c
+@@ -0,0 +1,201 @@
++// draws into a vulkan surface of the application, see mpv/embed_vk.h
++
++#include <stdatomic.h>
++
++#include "config.h"
++#include "mpv/embed_vk.h"
++#include "osdep/threads.h"
++#include "video/out/gpu/context.h"
++
++#include "common.h"
++#include "context.h"
++#include "utils.h"
++
++#if HAVE_DRM
++#include <fcntl.h>
++#include <unistd.h>
++#include "mpv/render_gl.h"
++#endif
++
++static mp_static_mutex embed_lock = MP_STATIC_MUTEX_INITIALIZER;
++static mpv_vk_embed embed;
++static bool embed_set;
++static struct vo *embed_vo;
++static atomic_int embed_width = 1;
++static atomic_int embed_height = 1;
++
++struct priv {
++    struct mpvk_ctx vk;
++    mpv_vk_embed embed;
++    int width, height;
++#if HAVE_DRM
++    mpv_opengl_drm_params_v2 drm;
++#endif
++};
++
++void mpv_vk_embed_set(const mpv_vk_embed *new_embed)
++{
++    mp_mutex_lock(&embed_lock);
++    embed_set = !!new_embed;
++    embed = new_embed ? *new_embed : (mpv_vk_embed){0};
++    mp_mutex_unlock(&embed_lock);
++}
++
++void mpv_vk_embed_resize(int width, int height)
++{
++    atomic_store(&embed_width, MPMAX(width, 1));
++    atomic_store(&embed_height, MPMAX(height, 1));
++    mp_mutex_lock(&embed_lock);
++    if (embed_vo)
++        vo_wakeup(embed_vo);
++    mp_mutex_unlock(&embed_lock);
++}
++
++static void set_vo(struct vo *vo)
++{
++    mp_mutex_lock(&embed_lock);
++    embed_vo = vo;
++    mp_mutex_unlock(&embed_lock);
++}
++
++#if HAVE_DRM
++// va-api has to decode on the gpu that draws, or the frames can't be shared
++static void open_render_node(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    pl_vulkan vulkan = p->vk.vulkan;
++    PFN_vkGetPhysicalDeviceProperties2 get_properties =
++        (PFN_vkGetPhysicalDeviceProperties2) p->vk.vkinst->get_proc_addr(
++            p->vk.vkinst->instance, "vkGetPhysicalDeviceProperties2");
++    if (!get_properties)
++        return;
++
++    VkPhysicalDeviceDrmPropertiesEXT drm = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
++    };
++    VkPhysicalDeviceProperties2 properties = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++        .pNext = &drm,
++    };
++    get_properties(vulkan->phys_device, &properties);
++    if (!drm.hasRender) {
++        MP_VERBOSE(ctx, "The GPU has no render node, so VA-API can't be used.\n");
++        return;
++    }
++
++    char path[64];
++    snprintf(path, sizeof(path), "/dev/dri/renderD%d", (int)drm.renderMinor);
++    p->drm.render_fd = open(path, O_RDWR | O_CLOEXEC);
++    if (p->drm.render_fd < 0) {
++        MP_WARN(ctx, "Can't open %s, so VA-API can't be used.\n", path);
++        return;
++    }
++    MP_VERBOSE(ctx, "Using %s for VA-API.\n", path);
++    ra_add_native_resource(ctx->ra, "drm_params_v2", &p->drm);
++}
++#endif
++
++static void embed_uninit(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    set_vo(NULL);
++    ra_vk_ctx_uninit(ctx);
++    mpvk_uninit(&p->vk);
++#if HAVE_DRM
++    if (p->drm.render_fd >= 0)
++        close(p->drm.render_fd);
++    p->drm.render_fd = -1;
++#endif
++}
++
++static void embed_swap_buffers(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    if (p->embed.presented)
++        p->embed.presented(p->embed.priv);
++}
++
++static bool embed_init(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
++#if HAVE_DRM
++    p->drm.fd = p->drm.render_fd = -1;
++#endif
++
++    mp_mutex_lock(&embed_lock);
++    bool set = embed_set;
++    p->embed = embed;
++    mp_mutex_unlock(&embed_lock);
++    if (!set) {
++        MP_VERBOSE(ctx, "The application has no surface to draw into.\n");
++        return false;
++    }
++
++    if (!mpvk_init(&p->vk, ctx, p->embed.surface_extension))
++        return false;
++
++    uint64_t surface = 0;
++    pl_vk_inst inst = p->vk.vkinst;
++    if (!p->embed.create_surface(p->embed.priv, (void *)inst->instance,
++                                 (void *)inst->get_proc_addr, &surface))
++    {
++        MP_ERR(ctx, "The application failed to create a surface.\n");
++        goto error;
++    }
++    p->vk.surface = (VkSurfaceKHR)surface;
++
++    // a hidden wayland surface never finishes a fifo present, which would
++    // block this thread
++    VkPresentModeKHR mode = HAVE_COCOA ? VK_PRESENT_MODE_FIFO_KHR
++                                       : VK_PRESENT_MODE_MAILBOX_KHR;
++    struct ra_ctx_params params = {
++        .swap_buffers = embed_swap_buffers,
++    };
++    if (!ra_vk_ctx_init(ctx, &p->vk, params, mode))
++        goto error;
++
++#if HAVE_DRM
++    open_render_node(ctx);
++#endif
++    set_vo(ctx->vo);
++    return true;
++
++error:
++    embed_uninit(ctx);
++    return false;
++}
++
++static bool embed_resize(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    p->width = atomic_load(&embed_width);
++    p->height = atomic_load(&embed_height);
++    return ra_vk_ctx_resize(ctx, p->width, p->height);
++}
++
++static bool embed_reconfig(struct ra_ctx *ctx)
++{
++    return embed_resize(ctx);
++}
++
++static int embed_control(struct ra_ctx *ctx, int *events, int request, void *arg)
++{
++    struct priv *p = ctx->priv;
++    if (p->width != atomic_load(&embed_width) ||
++        p->height != atomic_load(&embed_height))
++    {
++        embed_resize(ctx);
++        *events |= VO_EVENT_RESIZE;
++    }
++    return request == VOCTRL_CHECK_EVENTS ? VO_TRUE : VO_NOTIMPL;
++}
++
++const struct ra_ctx_fns ra_ctx_vulkan_embed = {
++    .type           = "vulkan",
++    .name           = "embedvk",
++    .description    = "Vulkan surface of the application",
++    .reconfig       = embed_reconfig,
++    .control        = embed_control,
++    .init           = embed_init,
++    .uninit         = embed_uninit,
++};
