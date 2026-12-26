@@ -280,6 +280,7 @@ package() {
       strip --strip-unneeded "$dir"/*.so.* ;;
     macos)
       cp -L "$PREFIX/lib/libmpv.2.dylib" "$dir/"
+      lipo "$dir/libmpv.2.dylib" -verify_arch "$ARCH"
       strip -x "$dir/libmpv.2.dylib"
       install_name_tool -id @rpath/libmpv.2.dylib "$dir/libmpv.2.dylib"
       codesign --force --sign - "$dir/libmpv.2.dylib"
