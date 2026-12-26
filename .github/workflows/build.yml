@@ -44,9 +44,24 @@ jobs:
           path: dist
           if-no-files-found: error
 
+  test-windows:
+    needs: docker
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+      - shell: bash
+        run: |
+          tar -xzf libmpv-*-windows-x86_64.tar.gz --strip-components=1
+          python test.py libmpv-2.dll vo=gpu-next gpu-api=d3d11
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [docker, macos]
+    needs: [docker, macos, test-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
