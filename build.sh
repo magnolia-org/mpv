@@ -220,8 +220,9 @@ PC
 build_libdovi() {
   local target=()
   [ "$TARGET" = windows ] && target=(--target x86_64-pc-windows-gnu)
-  # macos 27 refuses to load the plugins of a build that xcode's strip went over
-  CARGO_PROFILE_RELEASE_STRIP=none CARGO_TARGET_DIR="$PWD" cargo cinstall --manifest-path "$1/dolby_vision/Cargo.toml" --release \
+  # macos 27 refuses to load the plugins of a build that xcode's strip went over. the paths of
+  # whoever builds this don't belong into the library
+  CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS="--remap-path-prefix=$HOME=/build" CARGO_TARGET_DIR="$PWD" cargo cinstall --manifest-path "$1/dolby_vision/Cargo.toml" --release \
     --library-type staticlib --prefix "$PREFIX" --libdir "$PREFIX/lib" ${target[@]+"${target[@]}"}
 }
 build_libplacebo() {
