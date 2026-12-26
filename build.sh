@@ -64,31 +64,37 @@ INI
     -DCMAKE_CXX_COMPILER="$CROSS-g++-posix" -DCMAKE_RC_COMPILER="$CROSS-windres")
 fi
 
+# changes with the version of a library, our patches to it and how it is built
+fingerprint() {
+  { grep "^$1 " "$ROOT/sources.txt"; cat "$ROOT/patches/$1"-*.patch 2>/dev/null || true
+    declare -f "build_${1//-/_}"; } | cksum
+}
+
 # downloads a library in the exact version of sources.txt, and applies our patches to it
 fetch() {
   local name="$1" url commit dir="$SRC/$1"
   read -r url commit < <(awk -v name="$name" '$1 == name { print $2, $3 }' "$ROOT/sources.txt")
-  [ -f "$dir/.fetched" ] && [ "$(cat "$dir/.fetched")" = "$commit" ] && return
+  [ "$(cat "$dir/.fetched" 2>/dev/null)" = "$(fingerprint "$name")" ] && return
   rm -rf "$dir"
   git init -q "$dir"
   git -C "$dir" fetch -q --depth 1 "$url" "$commit"
   git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
   for patch in "$ROOT/patches/$name"-*.patch; do
-    [ -f "$patch" ] && git -C "$dir" apply "$patch"
+    if [ -f "$patch" ]; then git -C "$dir" apply "$patch"; fi
   done
-  echo "$commit" > "$dir/.fetched"
+  fingerprint "$name" > "$dir/.fetched"
 }
 
 # runs a step once: build <name> <function>
 build() {
   local name="$1"
-  [ -f "$OUT/$name.done" ] && return
+  [ "$(cat "$OUT/$name.done" 2>/dev/null)" = "$(fingerprint "$name")" ] && return
   echo "== $name"
   fetch "$name"
   rm -rf "${OUT:?}/$name"
   mkdir -p "$OUT/$name"
   (cd "$OUT/$name" && "build_${name//-/_}" "$SRC/$name")
-  touch "$OUT/$name.done"
+  fingerprint "$name" > "$OUT/$name.done"
 }
 
 meson_build() {
@@ -218,7 +224,7 @@ build_ffmpeg() {
 
 build_mpv() {
   local options=(-Dauto_features=disabled -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dbuild-date=false
-    -Dlua=disabled -Dlcms2=enabled -Dzlib=enabled -Dvector=enabled --default-library shared)
+    -Dlua=disabled -Dlcms2=enabled -Dzlib=enabled -Dvector=enabled --default-library shared -Db_lundef=true)
   local link
   case "$TARGET" in
     linux)
@@ -228,12 +234,12 @@ build_mpv() {
       link="-Wl,--gc-sections,--as-needed,--exclude-libs,ALL,-Bsymbolic -static-libgcc" ;;
     macos)
       echo '_mpv_*' > exports.txt
-      options+=(-Dgl=disabled -Dvulkan=enabled -Dcocoa=enabled -Dcoreaudio=enabled -Dvideotoolbox-pl=enabled
+      options+=(-Dgl=disabled -Dvulkan=enabled -Dcoreaudio=enabled -Dvideotoolbox-pl=enabled
         -Diconv=enabled)
       link="-Wl,-dead_strip -Wl,-exported_symbols_list,$PWD/exports.txt" ;;
     windows)
       options+=(-Dgl=disabled -Dd3d11=enabled -Dshaderc=enabled -Dspirv-cross=enabled -Dd3d-hwaccel=enabled
-        -Dwasapi=enabled)
+        -Dwasapi=enabled -Dwin32-threads=enabled)
       link="-Wl,--gc-sections,--exclude-libs,ALL -static" ;;
   esac
   LDFLAGS="$LDFLAGS $link" meson setup . "$1" "${MESON[@]}" "${options[@]}"

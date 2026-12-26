@@ -52,10 +52,20 @@ index 0000000..3bc7023
 +
 +#endif
 diff --git a/meson.build b/meson.build
-index b15f310..239009f 100644
+index b15f310..3b9adcd 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -1355,6 +1355,7 @@ if features['vulkan']
+@@ -875,6 +875,9 @@ if features['coreaudio']
+     sources += files('audio/out/ao_coreaudio.c',
+                      'audio/out/ao_coreaudio_exclusive.c',
+                      'audio/out/ao_coreaudio_properties.c')
++    if not features['cocoa']
++        sources += files('osdep/utils-mac.c')
++    endif
+ endif
+ 
+ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
+@@ -1355,6 +1358,7 @@ if features['vulkan']
      dependencies += vulkan
      sources += files('video/out/hwdec/hwdec_vulkan.c',
                       'video/out/vulkan/context.c',
@@ -63,7 +73,7 @@ index b15f310..239009f 100644
                       'video/out/vulkan/utils.c',
                       'video/filter/vf_gpu_vulkan.c')
  endif
-@@ -1850,7 +1851,7 @@ if get_option('libmpv')
+@@ -1850,7 +1854,7 @@ if get_option('libmpv')
      pkg.generate(libmpv, version: client_api_version,
                   description: 'mpv media player client library')
  
@@ -94,10 +104,10 @@ index 60c0641..457c4d6 100644
  // OpenGL contexts:
 diff --git a/video/out/vulkan/context_embed.c b/video/out/vulkan/context_embed.c
 new file mode 100644
-index 0000000..5dd4750
+index 0000000..a240a0c
 --- /dev/null
 +++ b/video/out/vulkan/context_embed.c
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,204 @@
 +// draws into a vulkan surface of the application, see mpv/embed_vk.h
 +
 +#include <stdatomic.h>
@@ -244,10 +254,13 @@ index 0000000..5dd4750
 +    }
 +    p->vk.surface = (VkSurfaceKHR)surface;
 +
++#ifdef __APPLE__
++    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
++#else
 +    // a hidden wayland surface never finishes a fifo present, which would
 +    // block this thread
-+    VkPresentModeKHR mode = HAVE_COCOA ? VK_PRESENT_MODE_FIFO_KHR
-+                                       : VK_PRESENT_MODE_MAILBOX_KHR;
++    VkPresentModeKHR mode = VK_PRESENT_MODE_MAILBOX_KHR;
++#endif
 +    struct ra_ctx_params params = {
 +        .swap_buffers = embed_swap_buffers,
 +    };
