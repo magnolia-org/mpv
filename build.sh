@@ -288,7 +288,9 @@ package() {
     windows)
       cp "$PREFIX/bin/libmpv-2.dll" "$dir/"
       cp "$PREFIX/lib/libmpv.dll.a" "$dir/mpv.lib"
-      "$CROSS-strip" --strip-unneeded "$dir/libmpv-2.dll" ;;
+      "$CROSS-strip" --strip-unneeded "$dir/libmpv-2.dll"
+      # these come with the compiler and not with windows
+      if "$CROSS-objdump" -p "$dir/libmpv-2.dll" | grep "DLL Name: lib"; then exit 1; fi ;;
   esac
   cp "$ROOT/sources.txt" "$dir/"
   for source in "$OUT"/*.done; do
