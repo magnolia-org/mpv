@@ -1,8 +1,6 @@
-# mpv for Magnolia
+[libmpv](https://github.com/mpv-player/mpv) builds for [Magnolia](https://github.com/magnolia-org/magnolia).
 
-Builds [libmpv](https://github.com/mpv-player/mpv) for [Magnolia](https://github.com/magnolia-org/magnolia): one library per system with everything inside, HDR, Dolby Vision and GPU decoding.
-
-Download it from the [releases](https://github.com/magnolia-org/mpv/releases), or build it:
+Download it from the [releases](https://github.com/magnolia-org/mpv/releases), or build from soruce:
 
 ```bash
 # linux and windows, on any system with docker
@@ -17,4 +15,4 @@ docker run --rm -v "$PWD:/mpv" mpv-linux ./build.sh linux
 
 ## License
 
-This repository is [MIT](LICENSE). The libraries it builds keep their own licenses, mainly the LGPL of mpv and FFmpeg. Their exact sources are listed in [sources.txt](sources.txt).
+Licensed under [MIT](LICENSE). The libraries it builds keep their own licenses, mainly the LGPL of mpv and FFmpeg. Their exact sources are listed in [sources.txt](sources.txt).
