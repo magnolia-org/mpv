@@ -38,8 +38,10 @@ jobs:
       - run: |
           brew install meson ninja pkgconf
           curl -fsSL -o cargo-c.zip https://github.com/lu-zero/cargo-c/releases/download/v0.10.28/cargo-c-macos.zip
-          unzip -qo cargo-c.zip -d ~/.cargo/bin
+          mkdir "$RUNNER_TEMP/cargo-c"
+          unzip -qo cargo-c.zip -d "$RUNNER_TEMP/cargo-c"
           rm cargo-c.zip
+          echo "$RUNNER_TEMP/cargo-c" >> "$GITHUB_PATH"
       - run: ./build.sh macos
       - uses: actions/upload-artifact@v4
         with:
